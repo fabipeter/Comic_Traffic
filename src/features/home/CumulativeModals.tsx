@@ -453,6 +453,30 @@ export const CumulativeDetailModal: React.FC = observer(() => {
     ? ratingStore.watchlist.find((w) => w.externalMediaId === item.externalId)
     : undefined;
 
+  const myReview =
+    item && userStore.isLoggedIn
+      ? ratingStore.findUserReviewForMedia(item.externalId, {
+          userId: userStore.profile?.id,
+          username: userStore.profile?.username,
+        })
+      : null;
+
+  // Prefill the form with the user's existing review (one review per title: edit, don't add another)
+  useEffect(() => {
+    if (!item) return;
+    if (myReview) {
+      setReviewScore(Math.max(10, Math.round(myReview.score)));
+      setReviewHeadline(myReview.headline);
+      setReviewText(myReview.reviewText);
+      setContainsSpoilers(myReview.containsSpoilers);
+    } else {
+      setReviewScore(92);
+      setReviewHeadline("");
+      setReviewText("");
+      setContainsSpoilers(false);
+    }
+  }, [item?.externalId, myReview?.id, myReview?.score, myReview?.headline, myReview?.reviewText]);
+
   useEffect(() => {
     if (!item) {
       setPersonalScoreInput("");
@@ -494,9 +518,9 @@ export const CumulativeDetailModal: React.FC = observer(() => {
       userId: userStore.profile?.id,
       token: activeToken,
     });
-    setReviewHeadline("");
-    setReviewText("");
-    setContainsSpoilers(false);
+    setReviewHeadline(myReview ? reviewHeadline : "");
+    setReviewText(myReview ? reviewText : "");
+    setContainsSpoilers(myReview ? containsSpoilers : false);
     setSubmitting(false);
   };
 
@@ -853,6 +877,12 @@ export const CumulativeDetailModal: React.FC = observer(() => {
         {/* Community Reviews & Submit Review Form */}
         <div className="ct-section-block">
           <h3>💬 Community Reviews & Cumulative Score Contribution</h3>
+          {myReview && (
+            <p className="ct-muted-text" role="status">
+              ✏️ You already published a review for this title. Editing it below
+              updates your existing review and rating — you can't add a second one.
+            </p>
+          )}
           <form onSubmit={handleReviewSubmit} className="ct-review-form">
             <div className="ct-review-form-row">
               <div className="ct-review-score-field">
@@ -904,6 +934,8 @@ export const CumulativeDetailModal: React.FC = observer(() => {
                   ? "Sign In to Submit Review"
                   : submitting
                   ? "Updating Cumulative Average..."
+                  : myReview
+                  ? "Update My Review & Recalculate Average"
                   : "Submit Review & Recalculate Average"}
               </button>
             </div>
@@ -1428,15 +1460,21 @@ export const CommunityBottomDrawer: React.FC = observer(() => {
       ratingStore.catalog[0];
     if (!target) return;
 
+    const existingMine = ratingStore.findUserReviewForMedia(target.externalId, {
+      userId: userStore.profile?.id,
+      username: userStore.profile?.username,
+    });
+
     await ratingStore.submitReview({
       externalMediaId: target.externalId,
       mediaTitle: target.title,
       mediaType: target.mediaType,
-      score: 94,
-      headline: "Live Abyss Feed Thought",
+      score: existingMine?.score ?? 94,
+      headline: existingMine?.headline ?? "Live Abyss Feed Thought",
       reviewText: quickComment,
-      containsSpoilers: false,
+      containsSpoilers: existingMine?.containsSpoilers ?? false,
       username: userStore.profile?.username || "comicwarden",
+      userId: userStore.profile?.id,
     });
     setQuickComment("");
   };

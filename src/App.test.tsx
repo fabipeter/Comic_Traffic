@@ -1625,4 +1625,49 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
       localStorage.removeItem("ct_user_profile");
     }
   });
+
+  test("27. One published review per title: resubmitting edits the existing review and never adds a second", async () => {
+    const postSpy = vi
+      .spyOn(encryptedBackendClient, "sendEncryptedPost")
+      .mockResolvedValue({
+        fromBackend: true,
+        data: { isSuccessful: true },
+        envelope: { encrypted: false, iv: "", payload: "", signature: "", timestamp: Date.now() },
+      });
+    try {
+      const oneStore = new RatingStore();
+      const target = oneStore.catalog[0];
+      const base = {
+        externalMediaId: target.externalId,
+        mediaTitle: target.title,
+        mediaType: target.mediaType,
+        containsSpoilers: false,
+        username: "solo_critic",
+        userId: "44444444-4444-4444-4444-444444444444",
+      };
+
+      await oneStore.submitReview({ ...base, score: 60, headline: "First", reviewText: "First take." });
+      await oneStore.submitReview({ ...base, score: 90, headline: "Edited", reviewText: "Changed my mind." });
+
+      const mine = oneStore.reviewsForMedia(target.externalId);
+      expect(mine).toHaveLength(1);
+      expect(mine[0].headline).toBe("Edited");
+      expect(mine[0].score).toBe(90);
+      expect(
+        oneStore.findUserReviewForMedia(target.externalId, { userId: base.userId })?.id
+      ).toBe(mine[0].id);
+
+      const community = oneStore
+        .getMediaByExternalId(target.externalId)!
+        .cumulativeRating.sources.find((s) => s.sourceId === "comictraffic_community");
+      expect(community?.voteCount).toBe(1);
+      expect(community?.normalizedScore).toBe(90);
+
+      // Removing the review frees the user to publish a fresh one
+      await oneStore.deleteReview(mine[0].id);
+      expect(oneStore.findUserReviewForMedia(target.externalId, { userId: base.userId })).toBeNull();
+    } finally {
+      postSpy.mockRestore();
+    }
+  });
 });

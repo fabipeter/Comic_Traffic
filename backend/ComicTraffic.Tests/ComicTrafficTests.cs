@@ -780,6 +780,43 @@ public class ComicTrafficBackendTests
     }
 
     [Fact]
+    public async Task SubmitReview_SecondSubmissionBySameUserUpdatesExistingReviewInsteadOfAddingOne()
+    {
+        await using var db = CreateInMemoryDbContext();
+        var calculator = new CumulativeRatingCalculator();
+        var jwt = new JwtTokenService(CreateTestConfiguration());
+        await DatabaseSeeder.SeedAsync(db, calculator, jwt);
+
+        var userId = Guid.NewGuid();
+        var otherUserId = Guid.NewGuid();
+        var handler = new SubmitReviewCommandHandler(db, calculator);
+
+        var first = await handler.Handle(new SubmitReviewCommand(
+            userId, "solo_critic", "movie-the-batman-2022", "The Batman", "Movie", 60, "Meh", "Too long."
+        ), CancellationToken.None);
+        Assert.False(first.IsUpdate);
+
+        var edited = await handler.Handle(new SubmitReviewCommand(
+            userId, "solo_critic", "movie-the-batman-2022", "The Batman", "Movie", 90, "Grew on me", "Rewatch changed my mind."
+        ), CancellationToken.None);
+
+        Assert.True(edited.IsUpdate);
+        Assert.Equal(first.Review.Id, edited.Review.Id);
+        Assert.Equal(1, db.Reviews.Count(r => r.UserId == userId && r.ExternalMediaId == "movie-the-batman-2022"));
+        Assert.Equal(90.0, edited.UpdatedCommunityScore);
+        Assert.Equal(1, edited.UpdatedCommunityVoteCount);
+        Assert.Equal("Grew on me", (await db.Reviews.FindAsync(first.Review.Id))!.Headline);
+
+        // A different user can still add their own review for the same title
+        var other = await handler.Handle(new SubmitReviewCommand(
+            otherUserId, "other_critic", "movie-the-batman-2022", "The Batman", "Movie", 70, "Solid", "Good noir."
+        ), CancellationToken.None);
+        Assert.False(other.IsUpdate);
+        Assert.Equal(2, other.UpdatedCommunityVoteCount);
+        Assert.Equal(80.0, other.UpdatedCommunityScore);
+    }
+
+    [Fact]
     public async Task PersistedUserReviewRatings_OverlayOntoCatalogAndLiveSearchResults()
     {
         await using var db = CreateInMemoryDbContext();

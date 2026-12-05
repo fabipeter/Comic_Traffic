@@ -1648,6 +1648,23 @@ export default class RatingStore {
     );
   };
 
+  /** Returns the signed-in user's single published review for a title (IMDb-style), if any. */
+  findUserReviewForMedia = (
+    externalMediaId: string,
+    identity: { userId?: string | null; username?: string | null }
+  ): UserReviewItem | null => {
+    const uid = String(identity.userId || "").toLowerCase();
+    const uname = String(identity.username || "").toLowerCase();
+    if (!uid && !uname) return null;
+    return (
+      this.reviewsForMedia(externalMediaId).find(
+        (r) =>
+          (uid && String(r.userId).toLowerCase() === uid) ||
+          (uname && r.username.toLowerCase() === uname)
+      ) || null
+    );
+  };
+
   submitReview = async (payload: {
     externalMediaId: string;
     mediaTitle: string;
@@ -1666,9 +1683,15 @@ export default class RatingStore {
       payload.userId || storedAuth.userId || "11111111-1111-1111-1111-111111111111";
     const effectiveToken = payload.token ?? storedAuth.token;
 
-    const optimisticReview: UserReviewItem = {
-      id: `rev-${Date.now()}`,
+    // One review per user per title: editing replaces the existing review rather than adding a second.
+    const existingReview = this.findUserReviewForMedia(payload.externalMediaId, {
       userId: effectiveUserId,
+      username: payload.username,
+    });
+
+    const optimisticReview: UserReviewItem = {
+      id: existingReview?.id || `rev-${Date.now()}`,
+      userId: existingReview?.userId || effectiveUserId,
       username: sanitizeUserText(payload.username || "comicwarden", 50),
       externalMediaId: sanitizeUserText(payload.externalMediaId, 120),
       mediaTitle: sanitizeUserText(payload.mediaTitle, 180),
@@ -1677,8 +1700,8 @@ export default class RatingStore {
       headline: sanitizeUserText(payload.headline, 180),
       reviewText: sanitizeUserText(payload.reviewText, 2000),
       containsSpoilers: Boolean(payload.containsSpoilers),
-      helpfulVotes: 1,
-      createdAt: new Date().toISOString(),
+      helpfulVotes: existingReview?.helpfulVotes ?? 1,
+      createdAt: existingReview?.createdAt || new Date().toISOString(),
     };
 
     const res = await encryptedBackendClient.sendEncryptedPost<any, any>(
@@ -1699,6 +1722,7 @@ export default class RatingStore {
           username: serverSavedReview.username || optimisticReview.username,
           score: serverSavedReview.score,
           createdAt: serverSavedReview.createdAt,
+          helpfulVotes: serverSavedReview.helpfulVotes ?? optimisticReview.helpfulVotes,
         }
       : optimisticReview;
 
@@ -1714,9 +1738,20 @@ export default class RatingStore {
         : undefined;
 
     runInAction(() => {
+      // Replace any prior review by the same user for this title (by id or ownership)
       this.reviews = [
         savedReview,
-        ...this.reviews.filter((r) => r.id !== savedReview.id),
+        ...this.reviews.filter(
+          (r) =>
+            r.id !== savedReview.id &&
+            r.id !== optimisticReview.id &&
+            !(
+              existingReview &&
+              r.externalMediaId === existingReview.externalMediaId &&
+              String(r.userId).toLowerCase() ===
+                String(existingReview.userId).toLowerCase()
+            )
+        ),
       ];
       this.encryptionLogs = [...encryptedBackendClient.logs];
 

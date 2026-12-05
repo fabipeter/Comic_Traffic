@@ -13,6 +13,7 @@ public class ReviewResultDto
     public double UpdatedCumulativeAverage { get; set; }
     public double UpdatedCommunityScore { get; set; }
     public int UpdatedCommunityVoteCount { get; set; }
+    public bool IsUpdate { get; set; }
 }
 
 public record GetAllReviewsQuery(int Limit = 200) : IRequest<List<UserReview>>;
@@ -111,22 +112,31 @@ public class SubmitReviewCommandHandler : IRequestHandler<SubmitReviewCommand, R
             ? request.Username.Trim()
             : $"User_{request.UserId.ToString("N")[..6]}";
 
-        var review = new UserReview
-        {
-            UserId = request.UserId,
-            Username = authorHandle,
-            ExternalMediaId = request.ExternalMediaId,
-            MediaTitle = request.MediaTitle,
-            MediaType = category,
-            Score = normalizedScore,
-            Headline = request.Headline.Trim(),
-            ReviewText = request.ReviewText.Trim(),
-            ContainsSpoilers = request.ContainsSpoilers,
-            HelpfulVotes = 1,
-            CreatedAt = DateTime.UtcNow
-        };
+        // One published review per user per title (IMDb-style): update the existing one instead of adding a second.
+        var review = await _db.Reviews.FirstOrDefaultAsync(
+            r => r.UserId == request.UserId && r.ExternalMediaId == request.ExternalMediaId,
+            cancellationToken);
+        bool isUpdate = review != null;
 
-        _db.Reviews.Add(review);
+        if (review == null)
+        {
+            review = new UserReview
+            {
+                UserId = request.UserId,
+                Username = authorHandle,
+                ExternalMediaId = request.ExternalMediaId,
+                MediaTitle = request.MediaTitle,
+                MediaType = category,
+                HelpfulVotes = 1,
+                CreatedAt = DateTime.UtcNow
+            };
+            _db.Reviews.Add(review);
+        }
+
+        review.Score = normalizedScore;
+        review.Headline = request.Headline.Trim();
+        review.ReviewText = request.ReviewText.Trim();
+        review.ContainsSpoilers = request.ContainsSpoilers;
         await _db.SaveChangesAsync(cancellationToken);
 
         // Compute authoritative community score across ALL persisted reviews for this title
@@ -180,7 +190,8 @@ public class SubmitReviewCommandHandler : IRequestHandler<SubmitReviewCommand, R
             Review = review,
             UpdatedCumulativeAverage = updatedCumulative,
             UpdatedCommunityScore = updatedCommunity,
-            UpdatedCommunityVoteCount = voteCount
+            UpdatedCommunityVoteCount = voteCount,
+            IsUpdate = isUpdate
         };
     }
 }

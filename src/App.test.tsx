@@ -1439,4 +1439,37 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
     unmount();
     store.ratingStore.setCompareModalOpen(false);
   });
+
+  test("25. Social Share & WhatsApp Link Preview Metadata: Open Graph / Twitter tags and WhatsApp-safe preview image", async () => {
+    const fs = await import("fs");
+    const path = await import("path");
+    const root = process.cwd();
+
+    const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+    expect(html).toContain('property="og:type" content="website"');
+    expect(html).toContain('property="og:site_name" content="Comic Traffic"');
+    expect(html).toContain('property="og:url" content="https://comictraffic.com/"');
+    expect(html).toContain('property="og:image" content="https://comictraffic.com/og-preview.jpg"');
+    expect(html).toContain('property="og:image:secure_url" content="https://comictraffic.com/og-preview.jpg"');
+    expect(html).toContain('property="og:image:type" content="image/jpeg"');
+    expect(html).toContain('property="og:image:width" content="1200"');
+    expect(html).toContain('property="og:image:height" content="630"');
+    expect(html).toContain('name="twitter:card" content="summary_large_image"');
+    expect(html).toContain('name="twitter:image" content="https://comictraffic.com/og-preview.jpg"');
+    expect(html).toContain('rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png"');
+
+    // Preview image must exist as valid JPEG under WhatsApp's 300 KB limit
+    const ogPath = path.join(root, "public", "og-preview.jpg");
+    const ogBytes = fs.readFileSync(ogPath);
+    expect(ogBytes[0]).toBe(0xff);
+    expect(ogBytes[1]).toBe(0xd8);
+    expect(ogBytes.length).toBeGreaterThan(10 * 1024);
+    expect(ogBytes.length).toBeLessThan(300 * 1024);
+
+    // Raster PNG icons exist and have valid PNG signatures
+    for (const iconName of ["comic-traffic-logo-512.png", "apple-touch-icon.png"]) {
+      const iconBytes = fs.readFileSync(path.join(root, "public", iconName));
+      expect(iconBytes.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBe(true);
+    }
+  });
 });

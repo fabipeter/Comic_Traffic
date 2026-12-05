@@ -1411,4 +1411,32 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
       store.ratingStore.setSearchQuery("");
     }
   });
+
+  test("24. Simplified Banner presents a clear, user-friendly app description with search and quick actions", () => {
+    store.ratingStore.setCompareModalOpen(false);
+    const { unmount } = render(
+      <MemoryRouter>
+        <LandingPage />
+      </MemoryRouter>
+    );
+
+    expect(
+      screen.getByRole("heading", {
+        level: 1,
+        name: /Cumulative community ratings for comics, movies, shows, books & games\./i,
+      })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/top review sites and community voices into one clear cumulative score/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(/Search comics, movies, TV shows, books, or games/i)
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Compare Titles$/i }));
+    expect(store.ratingStore.compareModalOpen).toBe(true);
+
+    unmount();
+    store.ratingStore.setCompareModalOpen(false);
+  });
 });

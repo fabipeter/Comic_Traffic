@@ -56,7 +56,11 @@ const IndexProfilePage: React.FC = () => {
       newListName,
       newListDesc,
       selectedListMediaIds,
-      profile.username
+      profile.username,
+      {
+        userId: userStore.profile?.id,
+        token: commonStore.token || userStore.profile?.accessToken || null,
+      }
     );
     setNewListName("");
     setNewListDesc("");
@@ -342,8 +346,8 @@ const IndexProfilePage: React.FC = () => {
 
             <div className="ct-watchlist-table">
               {filteredWatchlist.map((entry) => {
-                const matchedMedia = ratingStore.catalog.find(
-                  (c) => c.externalId === entry.externalMediaId
+                const matchedMedia = ratingStore.getMediaByExternalId(
+                  entry.externalMediaId
                 );
                 return (
                   <div key={entry.id} className="ct-watchlist-row">
@@ -370,7 +374,8 @@ const IndexProfilePage: React.FC = () => {
                       <div>
                         <small>Your Score</small>
                         <strong style={{ color: "#10b981" }}>
-                          {entry.userPersonalScore
+                          {entry.userPersonalScore !== null &&
+                          entry.userPersonalScore !== undefined
                             ? `${entry.userPersonalScore}%`
                             : "—"}
                         </strong>
@@ -384,7 +389,16 @@ const IndexProfilePage: React.FC = () => {
                           if (matchedMedia) {
                             ratingStore.upsertWatchlistItem(
                               matchedMedia,
-                              e.target.value as WatchlistEntry["status"]
+                              e.target.value as WatchlistEntry["status"],
+                              undefined,
+                              undefined,
+                              {
+                                userId: userStore.profile?.id,
+                                token:
+                                  commonStore.token ||
+                                  userStore.profile?.accessToken ||
+                                  null,
+                              }
                             );
                           }
                         }}
@@ -401,7 +415,12 @@ const IndexProfilePage: React.FC = () => {
                         type="button"
                         className="ct-remove-btn"
                         onClick={() =>
-                          ratingStore.removeWatchlistItem(entry.externalMediaId)
+                          ratingStore.removeWatchlistItem(
+                            entry.externalMediaId,
+                            commonStore.token ||
+                              userStore.profile?.accessToken ||
+                              null
+                          )
                         }
                       >
                         Remove

@@ -442,18 +442,33 @@ export const CumulativeDetailModal: React.FC = observer(() => {
   const [containsSpoilers, setContainsSpoilers] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [personalScoreInput, setPersonalScoreInput] = useState<string>("");
+  const [scoreSavedFeedback, setScoreSavedFeedback] = useState<boolean>(false);
   const [reportingReviewId, setReportingReviewId] = useState<string | null>(null);
   const [reportReason, setReportReason] = useState<
     "Spam" | "Harassment" | "Spoilers" | "CopyrightDMCA" | "Other"
   >("Spam");
   const [reportDetails, setReportDetails] = useState<string>("");
 
+  const existingWatchlist = item
+    ? ratingStore.watchlist.find((w) => w.externalMediaId === item.externalId)
+    : undefined;
+
+  useEffect(() => {
+    if (!item) {
+      setPersonalScoreInput("");
+      setScoreSavedFeedback(false);
+      return;
+    }
+    const saved = existingWatchlist?.userPersonalScore;
+    setPersonalScoreInput(
+      saved !== null && saved !== undefined ? String(saved) : ""
+    );
+    setScoreSavedFeedback(false);
+  }, [item?.externalId, existingWatchlist?.userPersonalScore]);
+
   if (!item) return null;
 
   const { cumulativeRating } = item;
-  const existingWatchlist = ratingStore.watchlist.find(
-    (w) => w.externalMediaId === item.externalId
-  );
   const mediaReviews = ratingStore.reviewsForMedia(item.externalId);
   const scoreColor = getScoreColor(cumulativeRating.finalCumulativeAverage);
 
@@ -466,6 +481,7 @@ export const CumulativeDetailModal: React.FC = observer(() => {
     }
     if (!reviewHeadline.trim() || !reviewText.trim()) return;
     setSubmitting(true);
+    const activeToken = commonStore.token || userStore.profile?.accessToken || null;
     await ratingStore.submitReview({
       externalMediaId: item.externalId,
       mediaTitle: item.title,
@@ -475,6 +491,8 @@ export const CumulativeDetailModal: React.FC = observer(() => {
       reviewText,
       containsSpoilers,
       username: userStore.profile?.username || "comicwarden",
+      userId: userStore.profile?.id,
+      token: activeToken,
     });
     setReviewHeadline("");
     setReviewText("");
@@ -488,10 +506,21 @@ export const CumulativeDetailModal: React.FC = observer(() => {
       navigate("/login");
       return;
     }
-    const parsedScore = personalScoreInput
-      ? Math.max(0, Math.min(100, Number(personalScoreInput)))
-      : existingWatchlist?.userPersonalScore ?? null;
-    await ratingStore.upsertWatchlistItem(item, status, parsedScore);
+    const trimmed = personalScoreInput.trim();
+    const numeric = trimmed !== "" ? Number(trimmed) : NaN;
+    const parsedScore =
+      trimmed !== "" && Number.isFinite(numeric)
+        ? Math.max(0, Math.min(100, numeric))
+        : existingWatchlist?.userPersonalScore ?? null;
+    const activeToken = commonStore.token || userStore.profile?.accessToken || null;
+    await ratingStore.upsertWatchlistItem(item, status, parsedScore, undefined, {
+      userId: userStore.profile?.id,
+      token: activeToken,
+    });
+    if (parsedScore !== null) {
+      setPersonalScoreInput(String(parsedScore));
+      setScoreSavedFeedback(true);
+    }
   };
 
   return (
@@ -669,13 +698,18 @@ export const CumulativeDetailModal: React.FC = observer(() => {
               type="number"
               min={0}
               max={100}
+              aria-label="Your personal score (0-100)"
               placeholder={
-                existingWatchlist?.userPersonalScore
+                existingWatchlist?.userPersonalScore !== null &&
+                existingWatchlist?.userPersonalScore !== undefined
                   ? `Your Score: ${existingWatchlist.userPersonalScore}%`
                   : "Your Score (0-100)"
               }
               value={personalScoreInput}
-              onChange={(e) => setPersonalScoreInput(e.target.value)}
+              onChange={(e) => {
+                setPersonalScoreInput(e.target.value);
+                setScoreSavedFeedback(false);
+              }}
               className="ct-personal-score-input"
             />
             <button
@@ -685,7 +719,7 @@ export const CumulativeDetailModal: React.FC = observer(() => {
                 handleWatchlistStatus(existingWatchlist?.status || "Completed")
               }
             >
-              Save Score
+              {scoreSavedFeedback ? "✓ Score Saved" : "Save Score"}
             </button>
           </div>
         </div>

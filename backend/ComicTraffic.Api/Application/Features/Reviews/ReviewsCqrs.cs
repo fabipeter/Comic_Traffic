@@ -12,7 +12,10 @@ public class ReviewResultDto
     public UserReview Review { get; set; } = new();
     public double UpdatedCumulativeAverage { get; set; }
     public double UpdatedCommunityScore { get; set; }
+    public int UpdatedCommunityVoteCount { get; set; }
 }
+
+public record GetAllReviewsQuery(int Limit = 200) : IRequest<List<UserReview>>;
 
 public record GetMediaReviewsQuery(string ExternalMediaId) : IRequest<List<UserReview>>;
 
@@ -43,6 +46,25 @@ public record ReportReviewCommand(
     string Reason,
     string Details = ""
 ) : IRequest<ContentReport>;
+
+public class GetAllReviewsQueryHandler : IRequestHandler<GetAllReviewsQuery, List<UserReview>>
+{
+    private readonly ComicTrafficDbContext _db;
+
+    public GetAllReviewsQueryHandler(ComicTrafficDbContext db)
+    {
+        _db = db;
+    }
+
+    public async Task<List<UserReview>> Handle(GetAllReviewsQuery request, CancellationToken cancellationToken)
+    {
+        int take = Math.Clamp(request.Limit, 1, 500);
+        return await _db.Reviews.AsNoTracking()
+            .OrderByDescending(r => r.CreatedAt)
+            .Take(take)
+            .ToListAsync(cancellationToken);
+    }
+}
 
 public class GetMediaReviewsQueryHandler : IRequestHandler<GetMediaReviewsQuery, List<UserReview>>
 {
@@ -105,9 +127,18 @@ public class SubmitReviewCommandHandler : IRequestHandler<SubmitReviewCommand, R
         };
 
         _db.Reviews.Add(review);
+        await _db.SaveChangesAsync(cancellationToken);
 
-        double updatedCumulative = normalizedScore;
-        double updatedCommunity = normalizedScore;
+        // Compute authoritative community score across ALL persisted reviews for this title
+        var mediaReviews = await _db.Reviews.AsNoTracking()
+            .Where(r => r.ExternalMediaId == request.ExternalMediaId)
+            .ToListAsync(cancellationToken);
+
+        int voteCount = Math.Max(1, mediaReviews.Count);
+        double updatedCommunity = mediaReviews.Count > 0
+            ? Math.Round(mediaReviews.Average(r => r.Score), 1)
+            : normalizedScore;
+        double updatedCumulative = updatedCommunity;
 
         var mediaItem = await _db.MediaItems.FirstOrDefaultAsync(
             m => m.ExternalId == request.ExternalMediaId,
@@ -116,32 +147,18 @@ public class SubmitReviewCommandHandler : IRequestHandler<SubmitReviewCommand, R
         if (mediaItem != null)
         {
             var sources = JsonSerializer.Deserialize<List<ExternalRatingSource>>(mediaItem.ExternalRatingsJson, JsonOptions) ?? new();
-            var communitySource = sources.FirstOrDefault(s => s.SourceId == "comictraffic_community");
-
-            if (communitySource != null)
+            sources.RemoveAll(s => string.Equals(s.SourceId, "comictraffic_community", StringComparison.OrdinalIgnoreCase));
+            sources.Add(new ExternalRatingSource
             {
-                int prevVotes = Math.Max(1, communitySource.VoteCount);
-                double newCommunityScore = ((communitySource.NormalizedScore * prevVotes) + normalizedScore) / (prevVotes + 1);
-                communitySource.NormalizedScore = Math.Round(newCommunityScore, 1);
-                communitySource.VoteCount = prevVotes + 1;
-                communitySource.RawScoreDisplay = $"{Math.Round(communitySource.NormalizedScore / 10.0, 1)} / 10";
-                updatedCommunity = communitySource.NormalizedScore;
-            }
-            else
-            {
-                sources.Add(new ExternalRatingSource
-                {
-                    SourceId = "comictraffic_community",
-                    SourceName = "ComicTraffic Community",
-                    Category = "ComicCommunity",
-                    NormalizedScore = normalizedScore,
-                    RawScoreDisplay = $"{Math.Round(normalizedScore / 10.0, 1)} / 10",
-                    VoteCount = 1,
-                    DefaultWeight = 1.15,
-                    AccentColor = "#a855f7"
-                });
-                updatedCommunity = normalizedScore;
-            }
+                SourceId = "comictraffic_community",
+                SourceName = "ComicTraffic Community",
+                Category = "ComicCommunity",
+                NormalizedScore = updatedCommunity,
+                RawScoreDisplay = $"{Math.Round(updatedCommunity / 10.0, 1):0.0} / 10",
+                VoteCount = voteCount,
+                DefaultWeight = 1.15,
+                AccentColor = "#a855f7"
+            });
 
             var summary = _calculator.CalculateCumulativeRating(sources);
             mediaItem.ExternalRatingsJson = JsonSerializer.Serialize(sources, JsonOptions);
@@ -155,15 +172,15 @@ public class SubmitReviewCommandHandler : IRequestHandler<SubmitReviewCommand, R
             mediaItem.LastUpdated = DateTime.UtcNow;
 
             updatedCumulative = summary.FinalCumulativeAverage;
+            await _db.SaveChangesAsync(cancellationToken);
         }
-
-        await _db.SaveChangesAsync(cancellationToken);
 
         return new ReviewResultDto
         {
             Review = review,
             UpdatedCumulativeAverage = updatedCumulative,
-            UpdatedCommunityScore = updatedCommunity
+            UpdatedCommunityScore = updatedCommunity,
+            UpdatedCommunityVoteCount = voteCount
         };
     }
 }

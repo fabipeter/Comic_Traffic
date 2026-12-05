@@ -1945,6 +1945,8 @@ function resolveAllowedProxyPath(endpoint) {
       return "/api/dashboard";
     case "/dashboard/watchlist":
       return "/api/dashboard/watchlist";
+    case "/dashboard/watchlist/remove":
+      return "/api/dashboard/watchlist/remove";
     case "/dashboard/lists":
       return "/api/dashboard/lists";
     case "/media":
@@ -1956,6 +1958,19 @@ function resolveAllowedProxyPath(endpoint) {
     default:
       return null;
   }
+}
+
+function resolveAllowedGetProxyPath(endpoint) {
+  if (typeof endpoint !== "string" || !endpoint.startsWith("/")) return null;
+  if (endpoint === "/media") return "/api/media";
+  if (endpoint === "/reviews") return "/api/reviews";
+  if (endpoint === "/dashboard") return "/api/dashboard";
+  const safeIdPattern = /^\/(media|reviews)\/([a-zA-Z0-9._:-]{1,128})$/;
+  const match = safeIdPattern.exec(endpoint);
+  if (match) {
+    return `/api/${match[1]}/${encodeURIComponent(match[2])}`;
+  }
+  return null;
 }
 
 function parseConfiguredBackendUrl(rawUrl) {
@@ -1996,9 +2011,55 @@ module.exports = async function handler(req, res) {
     return res.status(204).end();
   }
 
-  // 1. GET endpoints: Handshake OR Encrypted Catalog (/api/media)
+  // 1. GET endpoints: Handshake OR Proxied Data (/api/media, /api/reviews, /api/dashboard)
   if (req.method === "GET") {
     const endpoint = typeof req.query.endpoint === "string" ? req.query.endpoint : "";
+    const wantsEncryptedGet =
+      String(req.headers["x-response-encrypted"] || "").toLowerCase() === "true";
+    const sendGetPayload = (payloadObj) => {
+      if (wantsEncryptedGet) {
+        res.setHeader("X-Payload-Encrypted", "true");
+        return res.status(200).json(encryptEnvelope(payloadObj));
+      }
+      return res.status(200).json(payloadObj);
+    };
+
+    const backendUrl = parseConfiguredBackendUrl(process.env.BACKEND_API_URL);
+    const safeGetProxyPath = resolveAllowedGetProxyPath(endpoint);
+
+    if (backendUrl && safeGetProxyPath) {
+      const targetUrl = `${backendUrl.origin}${safeGetProxyPath}`;
+      const authHeader = Array.isArray(req.headers?.authorization)
+        ? req.headers.authorization[0]
+        : req.headers?.authorization;
+      const gatewaySecret = process.env.GATEWAY_SHARED_SECRET;
+      const forwardHeaders = {
+        Accept: "application/json",
+        Origin: corsOrigin,
+        ...(authHeader ? { Authorization: sanitizeHeaderText(authHeader) } : {}),
+        ...(gatewaySecret ? { "X-Gateway-Secret": sanitizeHeaderText(gatewaySecret) } : {}),
+      };
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const upstream = await fetch(targetUrl, {
+          method: "GET",
+          headers: forwardHeaders,
+          signal: controller.signal,
+        });
+        if (upstream.ok) {
+          const upstreamJson = await upstream.json().catch(() => null);
+          if (upstreamJson) {
+            return sendGetPayload(upstreamJson);
+          }
+        }
+      } catch {
+        // Fall through to safe fallback for /media or empty array for /reviews
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     if (endpoint === "/media" || endpoint.startsWith("/media")) {
       const encryptedCatalog = encryptEnvelope({
         isSuccessful: true,
@@ -2007,6 +2068,17 @@ module.exports = async function handler(req, res) {
       });
       res.setHeader("X-Payload-Encrypted", "true");
       return res.status(200).json(encryptedCatalog);
+    }
+
+    if (endpoint === "/reviews" || endpoint.startsWith("/reviews/")) {
+      return sendGetPayload({ isSuccessful: true, data: [] });
+    }
+
+    if (endpoint === "/dashboard") {
+      return res.status(503).json({
+        isSuccessful: false,
+        message: "Dashboard backend is temporarily unavailable.",
+      });
     }
 
     const { aesKey, hmacKey } = getDerivedKeys();

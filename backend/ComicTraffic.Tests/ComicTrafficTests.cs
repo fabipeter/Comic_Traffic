@@ -778,4 +778,57 @@ public class ComicTrafficBackendTests
         Assert.Equal("Game", boardGame.MediaType);
         Assert.Equal(new[] { "bgg" }, boardGame.CumulativeRating.Sources.Select(s => s.SourceId).ToArray());
     }
+
+    [Fact]
+    public async Task PersistedUserReviewRatings_OverlayOntoCatalogAndLiveSearchResults()
+    {
+        await using var db = CreateInMemoryDbContext();
+        var calculator = new CumulativeRatingCalculator();
+        var jwt = new JwtTokenService(CreateTestConfiguration());
+        await DatabaseSeeder.SeedAsync(db, calculator, jwt);
+
+        var user1 = Guid.NewGuid();
+        var user2 = Guid.NewGuid();
+        var submitHandler = new SubmitReviewCommandHandler(db, calculator);
+
+        // 1. Submit two reviews for a live-searched game NOT present in seeded media_items
+        var r1 = await submitHandler.Handle(new SubmitReviewCommand(
+            user1, "player_one", "cheapshark-steam-413150", "Stardew Valley", "Game", 80,
+            "Cozy classic", "Hours fly by."
+        ), CancellationToken.None);
+        var r2 = await submitHandler.Handle(new SubmitReviewCommand(
+            user2, "player_two", "cheapshark-steam-413150", "Stardew Valley", "Game", 100,
+            "Masterpiece", "Best farming RPG ever made."
+        ), CancellationToken.None);
+
+        Assert.Equal(90.0, r2.UpdatedCommunityScore);
+        Assert.Equal(2, r2.UpdatedCommunityVoteCount);
+
+        // 2. Live search overlays persisted community ratings onto the returned live item
+        var handler = new RouteStubHttpHandler(new List<(string, string)>
+        {
+            ("cheapshark.com/api/1.0/deals", """[{"title":"Stardew Valley","gameID":"147800","steamAppID":"413150","steamRatingPercent":"98","steamRatingCount":"680000","metacriticScore":"89","releaseDate":1456444800}]""")
+        });
+        using var http = new HttpClient(handler);
+        var liveService = new LiveMediaSearchService(http, _ => null, calculator);
+        var searchHandler = new SearchLiveExternalApisCommandHandler(db, calculator, liveService);
+
+        var liveRes = await searchHandler.Handle(new SearchLiveExternalApisCommand("stardew valley"), CancellationToken.None);
+        var liveStardew = Assert.Single(liveRes.Items, i => i.Title == "Stardew Valley");
+        var communitySrc = Assert.Single(liveStardew.CumulativeRating.Sources, s => s.SourceId == "comictraffic_community");
+        Assert.Equal(90.0, communitySrc.NormalizedScore);
+        Assert.Equal(2, communitySrc.VoteCount);
+
+        // 3. Seeded catalog query also overlays persisted ratings accurately
+        var catalogHandler = new GetMediaCatalogQueryHandler(db, calculator);
+        var catalogGames = await catalogHandler.Handle(new GetMediaCatalogQuery(MediaType: "Game"), CancellationToken.None);
+        var catalogStardew = Assert.Single(catalogGames, g => g.Title == "Stardew Valley");
+        var catCommunitySrc = Assert.Single(catalogStardew.CumulativeRating.Sources, s => s.SourceId == "comictraffic_community");
+        Assert.Equal(90.0, catCommunitySrc.NormalizedScore);
+        Assert.Equal(2, catCommunitySrc.VoteCount);
+
+        // 4. GetAllReviewsQuery returns persisted reviews
+        var allReviews = await new GetAllReviewsQueryHandler(db).Handle(new GetAllReviewsQuery(50), CancellationToken.None);
+        Assert.True(allReviews.Count >= 2);
+    }
 }

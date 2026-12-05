@@ -277,6 +277,13 @@ public class ReviewsController : ControllerBase
         _mediator = mediator;
     }
 
+    [HttpGet]
+    public async Task<IActionResult> GetAllReviews([FromQuery] int limit = 200, CancellationToken ct = default)
+    {
+        var reviews = await _mediator.Send(new GetAllReviewsQuery(limit), ct);
+        return Ok(new { isSuccessful = true, data = reviews });
+    }
+
     [HttpGet("{externalMediaId}")]
     public async Task<IActionResult> GetReviews(string externalMediaId, CancellationToken ct)
     {
@@ -398,9 +405,9 @@ public class DashboardController : ControllerBase
     public async Task<IActionResult> UpsertWatchlist([FromBody] UpsertWatchlistCommand command, CancellationToken ct)
     {
         var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-        Guid effectiveUserId = command.UserId != Guid.Empty
-            ? command.UserId
-            : (Guid.TryParse(claimId, out var parsed) ? parsed : Guid.Parse("11111111-1111-1111-1111-111111111111"));
+        Guid effectiveUserId = Guid.TryParse(claimId, out var parsed) && parsed != Guid.Empty
+            ? parsed
+            : (command.UserId != Guid.Empty ? command.UserId : Guid.Parse("11111111-1111-1111-1111-111111111111"));
 
         var item = await _mediator.Send(command with { UserId = effectiveUserId }, ct);
         return Ok(new { isSuccessful = true, data = item });
@@ -410,11 +417,23 @@ public class DashboardController : ControllerBase
     public async Task<IActionResult> RemoveWatchlist(string externalMediaId, [FromQuery] Guid? userId, CancellationToken ct)
     {
         var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-        Guid effectiveUserId = userId ?? (Guid.TryParse(claimId, out var parsed)
+        Guid effectiveUserId = Guid.TryParse(claimId, out var parsed) && parsed != Guid.Empty
             ? parsed
-            : Guid.Parse("11111111-1111-1111-1111-111111111111"));
+            : (userId ?? Guid.Parse("11111111-1111-1111-1111-111111111111"));
 
         bool removed = await _mediator.Send(new RemoveWatchlistCommand(effectiveUserId, externalMediaId), ct);
+        return Ok(new { isSuccessful = removed });
+    }
+
+    [HttpPost("watchlist/remove")]
+    public async Task<IActionResult> RemoveWatchlistByPost([FromBody] RemoveWatchlistRequestDto request, CancellationToken ct)
+    {
+        var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        Guid effectiveUserId = Guid.TryParse(claimId, out var parsed) && parsed != Guid.Empty
+            ? parsed
+            : Guid.Parse("11111111-1111-1111-1111-111111111111");
+
+        bool removed = await _mediator.Send(new RemoveWatchlistCommand(effectiveUserId, request.ExternalMediaId), ct);
         return Ok(new { isSuccessful = removed });
     }
 
@@ -422,14 +441,16 @@ public class DashboardController : ControllerBase
     public async Task<IActionResult> CreateCustomList([FromBody] CreateCustomListCommand command, CancellationToken ct)
     {
         var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-        Guid effectiveUserId = command.UserId != Guid.Empty
-            ? command.UserId
-            : (Guid.TryParse(claimId, out var parsed) ? parsed : Guid.Parse("11111111-1111-1111-1111-111111111111"));
+        Guid effectiveUserId = Guid.TryParse(claimId, out var parsed) && parsed != Guid.Empty
+            ? parsed
+            : (command.UserId != Guid.Empty ? command.UserId : Guid.Parse("11111111-1111-1111-1111-111111111111"));
 
         var list = await _mediator.Send(command with { UserId = effectiveUserId }, ct);
         return Ok(new { isSuccessful = true, data = list });
     }
 }
+
+public record RemoveWatchlistRequestDto(string ExternalMediaId);
 
 [ApiController]
 [Route("api/security")]

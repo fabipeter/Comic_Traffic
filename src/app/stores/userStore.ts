@@ -99,6 +99,15 @@ export default class UserStore {
         this.loginStatus = "";
       });
 
+      if (
+        resolvedProfile.accessToken &&
+        (import.meta as any).env?.MODE !== "test"
+      ) {
+        void store.ratingStore.syncUserDashboardFromBackend(
+          resolvedProfile.accessToken
+        );
+      }
+
       navigateToAppRoute("/dashboard");
       return resolvedProfile;
     } catch (error) {
@@ -211,6 +220,15 @@ export default class UserStore {
         }
         this.loginStatus = "";
       });
+
+      if (
+        resolvedProfile.accessToken &&
+        (import.meta as any).env?.MODE !== "test"
+      ) {
+        void store.ratingStore.syncUserDashboardFromBackend(
+          resolvedProfile.accessToken
+        );
+      }
 
       navigateToAppRoute("/dashboard");
       return resolvedProfile;

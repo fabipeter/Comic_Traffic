@@ -623,7 +623,7 @@ export const encryptedBackendClient = {
       }
       const res = await axios.get(`${PRIMARY_BACKEND_URL}${endpoint}`, {
         headers,
-        timeout: 2500,
+        timeout: 8000,
       });
       if (res.data && res.data.encrypted && res.data.payload) {
         if (!canEncrypt) {

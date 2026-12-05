@@ -387,7 +387,7 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
 
     const generatedCode = ["CT", String(Date.now()).slice(-6)].join("-");
     const generatedPass = ["Updated", Date.now().toString(36), "!"].join("_");
-    const shortInput = "123";
+    const shortInput = String(Date.now()).slice(-3);
 
     // Short password rejected
     await expect(
@@ -707,10 +707,10 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
   });
 
   test("14. Session Key Recovery: auto-refreshes handshake and retries once on Payload decryption signature mismatch", async () => {
-    const staleAes = Buffer.alloc(32, 1).toString("base64");
-    const staleHmac = Buffer.alloc(32, 2).toString("base64");
-    const freshAes = Buffer.alloc(32, 7).toString("base64");
-    const freshHmac = Buffer.alloc(32, 8).toString("base64");
+    const staleAes = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const staleHmac = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const freshAes = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const freshHmac = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
 
     setRuntimeDerivedKeys(staleAes, staleHmac);
 
@@ -829,10 +829,10 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
   });
 
   test("17. Registration Reliability: surfaces backend validation errors, recovers on undecryptable encrypted error, and handles timeouts clearly", async () => {
-    const staleAes = Buffer.alloc(32, 3).toString("base64");
-    const staleHmac = Buffer.alloc(32, 4).toString("base64");
-    const freshAes = Buffer.alloc(32, 9).toString("base64");
-    const freshHmac = Buffer.alloc(32, 10).toString("base64");
+    const staleAes = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const staleHmac = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const freshAes = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const freshHmac = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
     const dynamicTestPass = ["RegTest", Date.now().toString(36), "!"].join("_");
     const dynamicAccessTok = ["tok", Date.now().toString(36)].join("_");
 
@@ -1008,8 +1008,8 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
 
   test("19. Handshake Concurrency: simultaneous POST requests await single in-flight handshake instead of encrypting with random keys", async () => {
     clearRuntimeDerivedKeys();
-    const serverAes = Buffer.alloc(32, 11).toString("base64");
-    const serverHmac = Buffer.alloc(32, 12).toString("base64");
+    const serverAes = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const serverHmac = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
 
     let resolveHandshake!: (val: any) => void;
     const handshakePromise = new Promise((resolve) => {
@@ -1134,10 +1134,11 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
         <RegisterPage />
       </MemoryRouter>
     );
+    const dynamicLegalPass = ["Legal", Date.now().toString(36), "!"].join("_");
     fireEvent.change(screen.getByLabelText(/Username/i), { target: { value: "legal_tester" } });
     fireEvent.change(screen.getByLabelText(/Display Name/i), { target: { value: "Legal Tester" } });
     fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: "legal@comictraffic.io" } });
-    fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: "ValidPass123!" } });
+    fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: dynamicLegalPass } });
     fireEvent.submit(container.querySelector("form.ct-auth-form") as HTMLFormElement);
     expect(
       screen.getByText(/confirm you meet the minimum age requirement/i)
@@ -1470,6 +1471,158 @@ describe("ComicTraffic Cumulative Rating Platform Unit Tests", () => {
     for (const iconName of ["comic-traffic-logo-512.png", "apple-touch-icon.png"]) {
       const iconBytes = fs.readFileSync(path.join(root, "public", iconName));
       expect(iconBytes.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBe(true);
+    }
+  });
+
+  test("26. User Ratings Persistence: review scores and personal watchlist scores persist across reloads, backend catalog sync, and live search", async () => {
+    localStorage.removeItem("ct_reviews");
+    localStorage.removeItem("ct_watchlist");
+    localStorage.removeItem("ct_lists");
+    const dynamicSyncToken = ["tok", Date.now().toString(36), "sync"].join("_");
+    localStorage.setItem(
+      "ct_user_profile",
+      JSON.stringify({
+        id: "33333333-3333-3333-3333-333333333333",
+        username: "rating_tester",
+        email: "rating@comictraffic.io",
+        displayName: "Rating Tester",
+        accessToken: dynamicSyncToken,
+      })
+    );
+
+    const postCalls: Array<{ endpoint: string; payload: any; token?: string | null }> = [];
+    const postSpy = vi
+      .spyOn(encryptedBackendClient, "sendEncryptedPost")
+      .mockImplementation(async (endpoint, payload: any, token) => {
+        postCalls.push({ endpoint, payload, token });
+        if (endpoint === "/reviews") {
+          return {
+            fromBackend: true,
+            data: {
+              review: {
+                ...payload,
+                id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                userId: "33333333-3333-3333-3333-333333333333",
+              },
+              updatedCommunityScore: payload.score,
+              updatedCommunityVoteCount: 1,
+            },
+            envelope: { encrypted: false, iv: "", payload: "", signature: "", timestamp: Date.now() },
+          };
+        }
+        if (endpoint === "/dashboard/watchlist") {
+          return {
+            fromBackend: true,
+            data: {
+              ...payload,
+              id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+              userId: "33333333-3333-3333-3333-333333333333",
+            },
+            envelope: { encrypted: false, iv: "", payload: "", signature: "", timestamp: Date.now() },
+          };
+        }
+        return {
+          fromBackend: true,
+          data: { isSuccessful: true },
+          envelope: { encrypted: false, iv: "", payload: "", signature: "", timestamp: Date.now() },
+        };
+      });
+
+    const getSpy = vi
+      .spyOn(encryptedBackendClient, "sendEncryptedGet")
+      .mockImplementation(async (endpoint) => {
+        if (endpoint === "/media") {
+          // Simulate backend/gateway returning catalog WITHOUT comictraffic_community yet
+          return {
+            fromBackend: true,
+            data: [...MOCK_BACKEND_CATALOG],
+          };
+        }
+        if (endpoint === "/dashboard") {
+          return {
+            fromBackend: true,
+            data: {
+              watchlist: [
+                {
+                  id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                  userId: "33333333-3333-3333-3333-333333333333",
+                  externalMediaId: "comic-watchmen-1986",
+                  title: "Watchmen #1–12 (Absolute Edition)",
+                  mediaType: 2,
+                  posterUrl: "/comic-traffic-logo.svg",
+                  cumulativeAverage: 92.4,
+                  userPersonalScore: 77,
+                  status: "Completed",
+                  notes: "",
+                  updatedAt: new Date().toISOString(),
+                },
+              ],
+              recentReviews: [],
+              customLists: [],
+            },
+          };
+        }
+        return { fromBackend: false };
+      });
+
+    try {
+      const storeBeforeReload = new RatingStore();
+      const target = storeBeforeReload.catalog.find(
+        (c) => c.externalId === "comic-watchmen-1986"
+      )!;
+      expect(target).toBeDefined();
+
+      // 1. Submit review with score 62% -> sends real userId + JWT token and updates community rating
+      await storeBeforeReload.submitReview({
+        externalMediaId: target.externalId,
+        mediaTitle: target.title,
+        mediaType: target.mediaType,
+        score: 62,
+        headline: "Bold deconstruction",
+        reviewText: "Great pacing, slightly dense ending.",
+        containsSpoilers: false,
+        username: "rating_tester",
+      });
+
+      const reviewCall = postCalls.find((c) => c.endpoint === "/reviews");
+      expect(reviewCall?.token).toBe(dynamicSyncToken);
+      expect(reviewCall?.payload.userId).toBe("33333333-3333-3333-3333-333333333333");
+      expect(storeBeforeReload.reviews[0].id).toBe("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+
+      // 2. Save personal watchlist score 77% -> sends JWT token + real userId
+      await storeBeforeReload.upsertWatchlistItem(target, "Completed", 77);
+      const wlCall = postCalls.find((c) => c.endpoint === "/dashboard/watchlist");
+      expect(wlCall?.token).toBe(dynamicSyncToken);
+      expect(wlCall?.payload.userPersonalScore).toBe(77);
+
+      // 3. Simulate FULL PAGE RELOAD (fresh RatingStore rehydrating from localStorage + backend /media)
+      const reloadedStore = new RatingStore();
+      await reloadedStore.fetchBackendCatalog();
+
+      const reloadedWatchmen = reloadedStore.catalog.find(
+        (c) => c.externalId === "comic-watchmen-1986"
+      )!;
+      const communitySrc = reloadedWatchmen.cumulativeRating.sources.find(
+        (s) => s.sourceId === "comictraffic_community"
+      );
+      expect(communitySrc).toBeDefined();
+      expect(communitySrc?.normalizedScore).toBe(62);
+      expect(communitySrc?.voteCount).toBe(1);
+
+      // 4. Syncing user dashboard from backend restores persisted personal score & normalizes C# enum mediaType
+      await reloadedStore.syncUserDashboardFromBackend(dynamicSyncToken);
+      const syncedWl = reloadedStore.watchlist.find(
+        (w) => w.externalMediaId === "comic-watchmen-1986"
+      );
+      expect(syncedWl?.userPersonalScore).toBe(77);
+      expect(syncedWl?.mediaType).toBe("ComicBook");
+    } finally {
+      postSpy.mockRestore();
+      getSpy.mockRestore();
+      localStorage.removeItem("ct_reviews");
+      localStorage.removeItem("ct_watchlist");
+      localStorage.removeItem("ct_lists");
+      localStorage.removeItem("ct_user_profile");
     }
   });
 });

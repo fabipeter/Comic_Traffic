@@ -96,6 +96,7 @@ public class SearchLiveExternalApisCommandHandler : IRequestHandler<SearchLiveEx
         var live = await _liveSearch.SearchAsync(cleanQuery, cancellationToken);
         if (live.Items.Count > 0)
         {
+            await MediaMapper.ApplyPersistedCommunityRatingsAsync(_db, _calculator, live.Items, cancellationToken);
             return new LiveSearchResponseDto(live.Items, live.Providers, false);
         }
 
@@ -253,7 +254,9 @@ public class GetMediaCatalogQueryHandler : IRequestHandler<GetMediaCatalogQuery,
             _ => items.OrderByDescending(m => m.FinalCumulativeAverage).ThenByDescending(m => m.TotalVoteCount).ToList()
         };
 
-        return items.Select(m => MediaMapper.ToDto(m, _calculator)).ToList();
+        var dtos = items.Select(m => MediaMapper.ToDto(m, _calculator)).ToList();
+        await MediaMapper.ApplyPersistedCommunityRatingsAsync(_db, _calculator, dtos, cancellationToken);
+        return dtos;
     }
 }
 
@@ -273,7 +276,10 @@ public class GetMediaDetailByExternalIdQueryHandler : IRequestHandler<GetMediaDe
         var item = await _db.MediaItems.AsNoTracking()
             .FirstOrDefaultAsync(m => m.ExternalId == request.ExternalId, cancellationToken);
 
-        return item == null ? null : MediaMapper.ToDto(item, _calculator, request.CustomWeights);
+        if (item == null) return null;
+        var dto = MediaMapper.ToDto(item, _calculator, request.CustomWeights);
+        await MediaMapper.ApplyPersistedCommunityRatingsAsync(_db, _calculator, new[] { dto }, cancellationToken, request.CustomWeights);
+        return dto;
     }
 }
 
@@ -326,6 +332,7 @@ public class CompareMediaItemsQueryHandler : IRequestHandler<CompareMediaItemsQu
             .ToListAsync(cancellationToken);
 
         var dtos = entities.Select(m => MediaMapper.ToDto(m, _calculator)).ToList();
+        await MediaMapper.ApplyPersistedCommunityRatingsAsync(_db, _calculator, dtos, cancellationToken);
         var result = new MediaComparisonResultDto { Items = dtos };
 
         if (dtos.Count == 0)
@@ -404,5 +411,89 @@ internal static class MediaMapper
             AgeRating = entity.AgeRating,
             CumulativeRating = summary
         };
+    }
+
+    /// <summary>
+    /// Overlays persisted user review ratings from the database onto any list of MediaItemDtos
+    /// (catalog or live-searched) so user-submitted ratings survive reloads and appear consistently.
+    /// </summary>
+    public static async Task ApplyPersistedCommunityRatingsAsync(
+        ComicTrafficDbContext db,
+        ICumulativeRatingCalculator calculator,
+        IReadOnlyList<MediaItemDto> items,
+        CancellationToken cancellationToken,
+        IDictionary<string, double>? customWeights = null)
+    {
+        if (items.Count == 0) return;
+
+        List<UserReview> persistedReviews;
+        try
+        {
+            persistedReviews = await db.Reviews.AsNoTracking().ToListAsync(cancellationToken);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (persistedReviews.Count == 0) return;
+
+        var byExternalId = new Dictionary<string, List<UserReview>>(StringComparer.OrdinalIgnoreCase);
+        var byCanonical = new Dictionary<string, List<UserReview>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rev in persistedReviews)
+        {
+            if (!string.IsNullOrWhiteSpace(rev.ExternalMediaId))
+            {
+                if (!byExternalId.TryGetValue(rev.ExternalMediaId, out var idList))
+                    byExternalId[rev.ExternalMediaId] = idList = new List<UserReview>();
+                idList.Add(rev);
+            }
+
+            string tk = LiveMediaSearchService.TitleKey(rev.MediaTitle);
+            if (!string.IsNullOrEmpty(tk))
+            {
+                string cKey = $"{tk}|{rev.MediaType}";
+                if (!byCanonical.TryGetValue(cKey, out var canonList))
+                    byCanonical[cKey] = canonList = new List<UserReview>();
+                canonList.Add(rev);
+            }
+        }
+
+        foreach (var dto in items)
+        {
+            var matched = new Dictionary<Guid, UserReview>();
+            if (byExternalId.TryGetValue(dto.ExternalId, out var direct))
+            {
+                foreach (var r in direct) matched[r.Id] = r;
+            }
+            string dtoTitleKey = LiveMediaSearchService.TitleKey(dto.Title);
+            if (!string.IsNullOrEmpty(dtoTitleKey) &&
+                byCanonical.TryGetValue($"{dtoTitleKey}|{dto.MediaType}", out var canon))
+            {
+                foreach (var r in canon) matched[r.Id] = r;
+            }
+
+            if (matched.Count == 0) continue;
+
+            double avg = Math.Round(matched.Values.Average(r => r.Score), 1);
+            var sources = (dto.CumulativeRating?.Sources ?? new List<ExternalRatingSource>())
+                .Where(s => !string.Equals(s.SourceId, "comictraffic_community", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            sources.Add(new ExternalRatingSource
+            {
+                SourceId = "comictraffic_community",
+                SourceName = "ComicTraffic Community",
+                Category = "ComicCommunity",
+                RawScoreDisplay = $"{Math.Round(avg / 10.0, 1):0.0} / 10",
+                NormalizedScore = avg,
+                VoteCount = matched.Count,
+                DefaultWeight = 1.15,
+                AccentColor = "#a855f7"
+            });
+
+            dto.CumulativeRating = calculator.CalculateCumulativeRating(sources, customWeights);
+        }
     }
 }

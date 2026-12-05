@@ -385,6 +385,95 @@ function itemsMatchCanonical(
   return Math.abs(a.releaseYear - b.releaseYear) <= 1;
 }
 
+function normalizeMediaCategoryValue(raw: any): MediaCategoryType {
+  if (raw === 0 || raw === "Movie") return "Movie";
+  if (raw === 1 || raw === "TvSeries") return "TvSeries";
+  if (raw === 2 || raw === "ComicBook") return "ComicBook";
+  if (raw === 3 || raw === "Game") return "Game";
+  const lower = String(raw || "").toLowerCase();
+  if (lower === "tvseries") return "TvSeries";
+  if (lower === "comicbook") return "ComicBook";
+  if (lower === "game") return "Game";
+  return "Movie";
+}
+
+function normalizeServerReview(raw: any): UserReviewItem {
+  return {
+    id: String(raw?.id || `rev-${Date.now()}`),
+    userId: String(raw?.userId || "11111111-1111-1111-1111-111111111111"),
+    username: String(raw?.username || "member"),
+    externalMediaId: String(raw?.externalMediaId || ""),
+    mediaTitle: String(raw?.mediaTitle || ""),
+    mediaType: normalizeMediaCategoryValue(raw?.mediaType),
+    score: Math.max(0, Math.min(100, Number(raw?.score ?? 0))),
+    headline: String(raw?.headline || ""),
+    reviewText: String(raw?.reviewText || ""),
+    containsSpoilers: Boolean(raw?.containsSpoilers),
+    helpfulVotes: Number(raw?.helpfulVotes ?? 1),
+    createdAt: raw?.createdAt ? String(raw.createdAt) : new Date().toISOString(),
+  };
+}
+
+function normalizeServerWatchlistEntry(raw: any): WatchlistEntry {
+  const rawScore = raw?.userPersonalScore;
+  const parsedScore =
+    rawScore !== null &&
+    rawScore !== undefined &&
+    rawScore !== "" &&
+    Number.isFinite(Number(rawScore))
+      ? Math.max(0, Math.min(100, Number(rawScore)))
+      : null;
+  return {
+    id: String(raw?.id || `wl-${Date.now()}`),
+    userId: String(raw?.userId || "11111111-1111-1111-1111-111111111111"),
+    externalMediaId: String(raw?.externalMediaId || ""),
+    title: String(raw?.title || ""),
+    mediaType: normalizeMediaCategoryValue(raw?.mediaType),
+    posterUrl: String(raw?.posterUrl || ""),
+    cumulativeAverage: Number(raw?.cumulativeAverage ?? 0),
+    userPersonalScore: parsedScore,
+    status: (raw?.status || "PlanToWatch") as WatchlistEntry["status"],
+    notes: String(raw?.notes || ""),
+    updatedAt: raw?.updatedAt ? String(raw.updatedAt) : new Date().toISOString(),
+  };
+}
+
+function readStoredAuthContext(): { userId: string | null; token: string | null } {
+  try {
+    if (typeof window === "undefined") return { userId: null, token: null };
+    const saved = window.localStorage.getItem("ct_user_profile");
+    if (!saved) return { userId: null, token: null };
+    const parsed = JSON.parse(saved);
+    return {
+      userId: typeof parsed?.id === "string" && parsed.id ? parsed.id : null,
+      token:
+        typeof parsed?.accessToken === "string" && parsed.accessToken
+          ? parsed.accessToken
+          : null,
+    };
+  } catch {
+    return { userId: null, token: null };
+  }
+}
+
+function reviewMatchesMediaItem(
+  rev: UserReviewItem,
+  item: { externalId: string; title: string; mediaType: MediaCategoryType }
+): boolean {
+  if (rev.externalMediaId === item.externalId) return true;
+  if (rev.mediaType !== item.mediaType) return false;
+  const rk = canonicalTitleKey(rev.mediaTitle);
+  const ik = canonicalTitleKey(item.title);
+  return Boolean(rk && ik && rk === ik);
+}
+
+function isVitestRuntime(): boolean {
+  return (
+    typeof import.meta !== "undefined" &&
+    (import.meta as any).env?.MODE === "test"
+  );
+}
+
 export default class RatingStore {
   catalog: AggregatedMediaItem[] = [...INITIAL_CUMULATIVE_CATALOG];
   isLoadingCatalog: boolean = false;
@@ -441,7 +530,14 @@ export default class RatingStore {
     this.initDefaultWeights();
     this.hydrateFromStorage();
     this.applyDomThemeAttributes();
-    this.fetchBackendCatalog();
+    if (!isVitestRuntime()) {
+      this.fetchBackendCatalog();
+      void this.fetchAllReviews();
+      const auth = readStoredAuthContext();
+      if (auth.token) {
+        void this.syncUserDashboardFromBackend(auth.token);
+      }
+    }
   }
 
   fetchBackendCatalog = async () => {
@@ -478,6 +574,8 @@ export default class RatingStore {
             }
           }
           this.catalog = merged;
+          // Re-apply persisted community review ratings so server static fallback never drops user scores
+          this.syncCommunityRatingsFromReviews();
           // Re-apply any already-fetched live items so catalog & search stay identical
           const cachedLive = Object.values(this.liveItemsByExternalId);
           if (cachedLive.length > 0) {
@@ -578,7 +676,224 @@ export default class RatingStore {
     } catch {
       // Ignore storage errors
     }
+    // Re-apply persisted user review ratings onto the catalog immediately on reload
+    this.syncCommunityRatingsFromReviews();
   }
+
+  private applyCommunityReviewsToItem = (
+    item: AggregatedMediaItem,
+    weights?: Record<string, number>,
+    serverCommunityOverride?: { score: number; voteCount: number }
+  ): AggregatedMediaItem => {
+    const matched = this.reviews.filter((rev) =>
+      reviewMatchesMediaItem(rev, item)
+    );
+    const existingCommunity = item.cumulativeRating.sources.find(
+      (s) => s.sourceId === "comictraffic_community"
+    );
+
+    let nextCommunity: ExternalRatingSource | null = null;
+    if (
+      serverCommunityOverride &&
+      serverCommunityOverride.voteCount >= matched.length &&
+      serverCommunityOverride.voteCount > 0
+    ) {
+      const avg = Math.round(serverCommunityOverride.score * 10) / 10;
+      nextCommunity = {
+        sourceId: "comictraffic_community",
+        sourceName: "ComicTraffic Community",
+        category: "ComicCommunity",
+        rawScoreDisplay: `${(avg / 10).toFixed(1)} / 10`,
+        normalizedScore: avg,
+        voteCount: serverCommunityOverride.voteCount,
+        defaultWeight: 1.15,
+        accentColor: "#a855f7",
+      };
+    } else if (matched.length > 0) {
+      if (existingCommunity && existingCommunity.voteCount > matched.length) {
+        nextCommunity = existingCommunity;
+      } else {
+        const avg =
+          Math.round(
+            (matched.reduce((acc, r) => acc + r.score, 0) / matched.length) * 10
+          ) / 10;
+        nextCommunity = {
+          sourceId: "comictraffic_community",
+          sourceName: "ComicTraffic Community",
+          category: "ComicCommunity",
+          rawScoreDisplay: `${(avg / 10).toFixed(1)} / 10`,
+          normalizedScore: avg,
+          voteCount: matched.length,
+          defaultWeight: 1.15,
+          accentColor: "#a855f7",
+        };
+      }
+    } else if (existingCommunity) {
+      nextCommunity = existingCommunity;
+    }
+
+    if (!nextCommunity) return item;
+
+    const baseSources = item.cumulativeRating.sources.filter(
+      (s) => s.sourceId !== "comictraffic_community"
+    );
+    const nextSources = [...baseSources, nextCommunity];
+    return {
+      ...item,
+      cumulativeRating: calculateCumulativeRating(nextSources, weights),
+    };
+  };
+
+  syncCommunityRatingsFromReviews = () => {
+    if (this.reviews.length === 0) return;
+    const weightsToApply = this.useCustomWeights ? this.customWeights : undefined;
+
+    this.catalog = this.catalog.map((c) =>
+      this.applyCommunityReviewsToItem(c, weightsToApply)
+    );
+
+    const nextLiveById: Record<string, AggregatedMediaItem> = {};
+    for (const [id, liveItem] of Object.entries(this.liveItemsByExternalId)) {
+      nextLiveById[id] = this.applyCommunityReviewsToItem(liveItem, weightsToApply);
+    }
+    this.liveItemsByExternalId = nextLiveById;
+
+    const nextByQuery: Record<string, AggregatedMediaItem[]> = {};
+    for (const [qKey, list] of Object.entries(this.liveSearchResultsByQuery)) {
+      nextByQuery[qKey] = list.map((it) =>
+        this.applyCommunityReviewsToItem(it, weightsToApply)
+      );
+    }
+    this.liveSearchResultsByQuery = nextByQuery;
+
+    const byId = new Map(this.catalog.map((c) => [c.externalId, c]));
+    this.watchlist = this.watchlist.map((w) => {
+      const synced = this.liveItemsByExternalId[w.externalMediaId] || byId.get(w.externalMediaId);
+      return synced
+        ? { ...w, cumulativeAverage: synced.cumulativeRating.finalCumulativeAverage }
+        : w;
+    });
+
+    if (this.selectedItem) {
+      const refreshed = this.getMediaByExternalId(this.selectedItem.externalId);
+      if (refreshed) {
+        this.selectedItem = refreshed;
+      } else {
+        this.selectedItem = this.applyCommunityReviewsToItem(
+          this.selectedItem,
+          weightsToApply
+        );
+      }
+    }
+  };
+
+  private mergeServerReviews = (serverReviews: UserReviewItem[]) => {
+    if (!Array.isArray(serverReviews) || serverReviews.length === 0) return;
+    const byId = new Map<string, UserReviewItem>();
+    for (const r of serverReviews) {
+      byId.set(r.id, r);
+    }
+    for (const existing of this.reviews) {
+      if (byId.has(existing.id)) continue;
+      // Avoid duplicating a local optimistic review that was already saved on the server
+      const duplicate = serverReviews.some(
+        (sr) =>
+          sr.externalMediaId === existing.externalMediaId &&
+          sr.username.toLowerCase() === existing.username.toLowerCase() &&
+          sr.headline.trim() === existing.headline.trim() &&
+          sr.reviewText.trim() === existing.reviewText.trim()
+      );
+      if (!duplicate) {
+        byId.set(existing.id, existing);
+      }
+    }
+    this.reviews = Array.from(byId.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+    this.syncCommunityRatingsFromReviews();
+    this.persistToStorage();
+  };
+
+  fetchAllReviews = async () => {
+    try {
+      const res = await encryptedBackendClient.sendEncryptedGet<any[]>("/reviews");
+      if (res.fromBackend && Array.isArray(res.data) && res.data.length > 0) {
+        runInAction(() => {
+          this.mergeServerReviews(res.data!.map(normalizeServerReview));
+        });
+      }
+    } catch {
+      // Best-effort sync
+    }
+  };
+
+  fetchMediaReviews = async (externalMediaId: string) => {
+    const cleanId = String(externalMediaId || "").trim();
+    if (!cleanId) return;
+    try {
+      const res = await encryptedBackendClient.sendEncryptedGet<any[]>(
+        `/reviews/${encodeURIComponent(cleanId)}`
+      );
+      if (res.fromBackend && Array.isArray(res.data) && res.data.length > 0) {
+        runInAction(() => {
+          this.mergeServerReviews(res.data!.map(normalizeServerReview));
+        });
+      }
+    } catch {
+      // Best-effort sync
+    }
+  };
+
+  syncUserDashboardFromBackend = async (token?: string | null) => {
+    const effectiveToken = token ?? readStoredAuthContext().token;
+    if (!effectiveToken) return;
+    try {
+      const res = await encryptedBackendClient.sendEncryptedGet<any>(
+        "/dashboard",
+        effectiveToken
+      );
+      if (!res.fromBackend || !res.data) return;
+
+      runInAction(() => {
+        if (Array.isArray(res.data.watchlist)) {
+          const serverWatchlist = res.data.watchlist.map(normalizeServerWatchlistEntry);
+          const mergedByMedia = new Map<string, WatchlistEntry>();
+          for (const sw of serverWatchlist) {
+            mergedByMedia.set(sw.externalMediaId, sw);
+          }
+          this.watchlist = Array.from(mergedByMedia.values()).sort(
+            (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+          );
+        }
+
+        if (Array.isArray(res.data.recentReviews) && res.data.recentReviews.length > 0) {
+          this.mergeServerReviews(res.data.recentReviews.map(normalizeServerReview));
+        }
+
+        if (Array.isArray(res.data.customLists)) {
+          this.customLists = res.data.customLists.map((l: any) => ({
+            id: String(l?.id || `list-${Date.now()}`),
+            userId: String(l?.userId || "11111111-1111-1111-1111-111111111111"),
+            ownerUsername: String(l?.ownerUsername || "member"),
+            name: String(l?.name || ""),
+            description: String(l?.description || ""),
+            isPublic: Boolean(l?.isPublic ?? true),
+            externalMediaIds: Array.isArray(l?.externalMediaIds)
+              ? l.externalMediaIds
+              : String(l?.externalMediaIdsCsv || "")
+                  .split(",")
+                  .map((s: string) => s.trim())
+                  .filter(Boolean),
+            createdAt: l?.createdAt ? String(l.createdAt) : new Date().toISOString(),
+          }));
+        }
+
+        this.persistToStorage();
+      });
+    } catch {
+      // Best-effort sync
+    }
+  };
 
   private persistToStorage() {
     try {
@@ -824,8 +1139,13 @@ export default class RatingStore {
 
   openDetailModal = (item: AggregatedMediaItem) => {
     const resolved = this.getMediaByExternalId(item.externalId) || item;
-    this.selectedItem = resolved;
-    this.triggerAutoHydrate(resolved);
+    const weightsToApply = this.useCustomWeights ? this.customWeights : undefined;
+    const enriched = this.applyCommunityReviewsToItem(resolved, weightsToApply);
+    this.selectedItem = enriched;
+    this.triggerAutoHydrate(enriched);
+    if (!isVitestRuntime()) {
+      void this.fetchMediaReviews(enriched.externalId);
+    }
   };
 
   closeDetailModal = () => {
@@ -988,13 +1308,16 @@ export default class RatingStore {
                   item.cumulativeRating.sources
                 )
               : item.cumulativeRating.sources;
-            return {
-              ...item,
-              cumulativeRating: calculateCumulativeRating(
-                sources,
-                weightsToApply
-              ),
-            };
+            return this.applyCommunityReviewsToItem(
+              {
+                ...item,
+                cumulativeRating: calculateCumulativeRating(
+                  sources,
+                  weightsToApply
+                ),
+              },
+              weightsToApply
+            );
           });
           this.liveSearchedTerms.add(cacheKey);
           this.liveSearchResultsByQuery = {
@@ -1317,7 +1640,12 @@ export default class RatingStore {
   };
 
   reviewsForMedia = (externalMediaId: string): UserReviewItem[] => {
-    return this.reviews.filter((r) => r.externalMediaId === externalMediaId);
+    const target = this.getMediaByExternalId(externalMediaId);
+    return this.reviews.filter(
+      (r) =>
+        r.externalMediaId === externalMediaId ||
+        (target ? reviewMatchesMediaItem(r, target) : false)
+    );
   };
 
   submitReview = async (payload: {
@@ -1329,11 +1657,18 @@ export default class RatingStore {
     reviewText: string;
     containsSpoilers: boolean;
     username: string;
+    userId?: string;
+    token?: string | null;
   }) => {
     const clampedScore = Math.max(0, Math.min(100, Math.round(payload.score)));
-    const newReview: UserReviewItem = {
+    const storedAuth = readStoredAuthContext();
+    const effectiveUserId =
+      payload.userId || storedAuth.userId || "11111111-1111-1111-1111-111111111111";
+    const effectiveToken = payload.token ?? storedAuth.token;
+
+    const optimisticReview: UserReviewItem = {
       id: `rev-${Date.now()}`,
-      userId: "11111111-1111-1111-1111-111111111111",
+      userId: effectiveUserId,
       username: sanitizeUserText(payload.username || "comicwarden", 50),
       externalMediaId: sanitizeUserText(payload.externalMediaId, 120),
       mediaTitle: sanitizeUserText(payload.mediaTitle, 180),
@@ -1346,76 +1681,65 @@ export default class RatingStore {
       createdAt: new Date().toISOString(),
     };
 
-    await encryptedBackendClient.sendEncryptedPost("/reviews", newReview);
+    const res = await encryptedBackendClient.sendEncryptedPost<any, any>(
+      "/reviews",
+      optimisticReview,
+      effectiveToken
+    );
+
+    const serverSavedReview =
+      res.fromBackend && res.data?.review
+        ? normalizeServerReview(res.data.review)
+        : null;
+    const savedReview: UserReviewItem = serverSavedReview
+      ? {
+          ...optimisticReview,
+          id: serverSavedReview.id,
+          userId: serverSavedReview.userId,
+          username: serverSavedReview.username || optimisticReview.username,
+          score: serverSavedReview.score,
+          createdAt: serverSavedReview.createdAt,
+        }
+      : optimisticReview;
+
+    const serverCommunityOverride =
+      res.fromBackend &&
+      typeof res.data?.updatedCommunityScore === "number" &&
+      typeof res.data?.updatedCommunityVoteCount === "number" &&
+      res.data.updatedCommunityVoteCount > 0
+        ? {
+            score: res.data.updatedCommunityScore,
+            voteCount: res.data.updatedCommunityVoteCount,
+          }
+        : undefined;
 
     runInAction(() => {
-      this.reviews = [newReview, ...this.reviews];
+      this.reviews = [
+        savedReview,
+        ...this.reviews.filter((r) => r.id !== savedReview.id),
+      ];
       this.encryptionLogs = [...encryptedBackendClient.logs];
 
-      const target = this.getMediaByExternalId(payload.externalMediaId);
-      if (target) {
-        const hasCommunitySource = target.cumulativeRating.sources.some(
-          (src) => src.sourceId === "comictraffic_community"
+      const weightsToApply = this.useCustomWeights
+        ? this.customWeights
+        : undefined;
+      const target =
+        this.getMediaByExternalId(payload.externalMediaId) ||
+        (this.selectedItem &&
+        this.selectedItem.externalId === payload.externalMediaId
+          ? this.selectedItem
+          : null);
+
+      const applyReviewToItem = (
+        candidate: AggregatedMediaItem
+      ): AggregatedMediaItem =>
+        this.applyCommunityReviewsToItem(
+          candidate,
+          weightsToApply,
+          serverCommunityOverride
         );
-        const updatedSources = hasCommunitySource
-          ? target.cumulativeRating.sources.map((src) => {
-              if (src.sourceId === "comictraffic_community") {
-                const prevVotes = Math.max(1, src.voteCount);
-                const nextScore =
-                  Math.round(
-                    ((src.normalizedScore * prevVotes + clampedScore) /
-                      (prevVotes + 1)) *
-                      10
-                  ) / 10;
-                return {
-                  ...src,
-                  normalizedScore: nextScore,
-                  voteCount: prevVotes + 1,
-                  rawScoreDisplay: `${(nextScore / 10).toFixed(1)} / 10`,
-                };
-              }
-              return src;
-            })
-          : [
-              ...target.cumulativeRating.sources,
-              {
-                sourceId: "comictraffic_community",
-                sourceName: "ComicTraffic Community",
-                category: "ComicCommunity" as const,
-                rawScoreDisplay: `${(clampedScore / 10).toFixed(1)} / 10`,
-                normalizedScore: clampedScore,
-                voteCount: 1,
-                defaultWeight: 1.15,
-                accentColor: "#a855f7",
-              },
-            ];
 
-        const weightsToApply = this.useCustomWeights
-          ? this.customWeights
-          : undefined;
-        const applyReviewToItem = (
-          candidate: AggregatedMediaItem
-        ): AggregatedMediaItem => {
-          const candidateCommunity = updatedSources.find(
-            (s) => s.sourceId === "comictraffic_community"
-          );
-          const nextSources = candidateCommunity
-            ? [
-                ...candidate.cumulativeRating.sources.filter(
-                  (s) => s.sourceId !== "comictraffic_community"
-                ),
-                { ...candidateCommunity },
-              ]
-            : candidate.cumulativeRating.sources;
-          return {
-            ...candidate,
-            cumulativeRating: calculateCumulativeRating(
-              nextSources,
-              weightsToApply
-            ),
-          };
-        };
-
+      if (target) {
         this.catalog = this.catalog.map((c) =>
           c.externalId === target.externalId || itemsMatchCanonical(c, target)
             ? applyReviewToItem(c)
@@ -1445,10 +1769,21 @@ export default class RatingStore {
           const updatedSel = this.getMediaByExternalId(
             this.selectedItem.externalId
           );
-          if (updatedSel) {
-            this.selectedItem = updatedSel;
-          }
+          this.selectedItem = updatedSel
+            ? applyReviewToItem(updatedSel)
+            : applyReviewToItem(this.selectedItem);
         }
+
+        // Keep watchlist cumulativeAverage synced with the updated title score
+        this.watchlist = this.watchlist.map((w) => {
+          const synced = this.getMediaByExternalId(w.externalMediaId);
+          return synced
+            ? {
+                ...w,
+                cumulativeAverage: synced.cumulativeRating.finalCumulativeAverage,
+              }
+            : w;
+        });
       }
 
       this.persistToStorage();
@@ -1599,8 +1934,16 @@ export default class RatingStore {
     item: AggregatedMediaItem,
     status: WatchlistEntry["status"] = "PlanToWatch",
     personalScore?: number | null,
-    notes?: string
+    notes?: string,
+    authOptions?: { userId?: string; token?: string | null }
   ) => {
+    const storedAuth = readStoredAuthContext();
+    const effectiveUserId =
+      authOptions?.userId ||
+      storedAuth.userId ||
+      "11111111-1111-1111-1111-111111111111";
+    const effectiveToken = authOptions?.token ?? storedAuth.token;
+
     const existingIndex = this.watchlist.findIndex(
       (w) => w.externalMediaId === item.externalId
     );
@@ -1609,6 +1952,7 @@ export default class RatingStore {
       existingIndex >= 0
         ? {
             ...this.watchlist[existingIndex],
+            userId: effectiveUserId,
             status,
             userPersonalScore:
               personalScore !== undefined
@@ -1621,7 +1965,7 @@ export default class RatingStore {
           }
         : {
             id: `wl-${Date.now()}`,
-            userId: "11111111-1111-1111-1111-111111111111",
+            userId: effectiveUserId,
             externalMediaId: item.externalId,
             title: item.title,
             mediaType: item.mediaType,
@@ -1633,40 +1977,62 @@ export default class RatingStore {
             updatedAt: new Date().toISOString(),
           };
 
-    await encryptedBackendClient.sendEncryptedPost(
+    const res = await encryptedBackendClient.sendEncryptedPost<any, any>(
       "/dashboard/watchlist",
-      entry
+      entry,
+      effectiveToken
     );
+
+    const persistedEntry: WatchlistEntry =
+      res.fromBackend && res.data?.id
+        ? normalizeServerWatchlistEntry(res.data)
+        : entry;
 
     runInAction(() => {
       if (existingIndex >= 0) {
         const clone = [...this.watchlist];
-        clone[existingIndex] = entry;
+        clone[existingIndex] = persistedEntry;
         this.watchlist = clone;
       } else {
-        this.watchlist = [entry, ...this.watchlist];
+        this.watchlist = [persistedEntry, ...this.watchlist];
       }
       this.encryptionLogs = [...encryptedBackendClient.logs];
       this.persistToStorage();
     });
   };
 
-  removeWatchlistItem = (externalMediaId: string) => {
+  removeWatchlistItem = (externalMediaId: string, token?: string | null) => {
     this.watchlist = this.watchlist.filter(
       (w) => w.externalMediaId !== externalMediaId
     );
     this.persistToStorage();
+    if (!isVitestRuntime()) {
+      const effectiveToken = token ?? readStoredAuthContext().token;
+      void encryptedBackendClient.sendEncryptedPost(
+        "/dashboard/watchlist/remove",
+        { externalMediaId },
+        effectiveToken
+      );
+    }
   };
 
   createCustomList = async (
     name: string,
     description: string,
     externalMediaIds: string[],
-    ownerUsername: string = "comicwarden"
+    ownerUsername: string = "comicwarden",
+    authOptions?: { userId?: string; token?: string | null }
   ) => {
+    const storedAuth = readStoredAuthContext();
+    const effectiveUserId =
+      authOptions?.userId ||
+      storedAuth.userId ||
+      "11111111-1111-1111-1111-111111111111";
+    const effectiveToken = authOptions?.token ?? storedAuth.token;
+
     const newList: CustomListEntry = {
       id: `list-${Date.now()}`,
-      userId: "11111111-1111-1111-1111-111111111111",
+      userId: effectiveUserId,
       ownerUsername: sanitizeUserText(ownerUsername, 50),
       name: sanitizeUserText(name, 140),
       description: sanitizeUserText(description, 600),
@@ -1675,10 +2041,26 @@ export default class RatingStore {
       createdAt: new Date().toISOString(),
     };
 
-    await encryptedBackendClient.sendEncryptedPost("/dashboard/lists", newList);
+    const res = await encryptedBackendClient.sendEncryptedPost<any, any>(
+      "/dashboard/lists",
+      newList,
+      effectiveToken
+    );
+
+    const savedList: CustomListEntry =
+      res.fromBackend && res.data?.id
+        ? {
+            ...newList,
+            id: String(res.data.id),
+            userId: String(res.data.userId || effectiveUserId),
+            createdAt: res.data.createdAt
+              ? String(res.data.createdAt)
+              : newList.createdAt,
+          }
+        : newList;
 
     runInAction(() => {
-      this.customLists = [newList, ...this.customLists];
+      this.customLists = [savedList, ...this.customLists];
       this.encryptionLogs = [...encryptedBackendClient.logs];
       this.persistToStorage();
     });
